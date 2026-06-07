@@ -1,0 +1,294 @@
+diff --git a/patches/tinycc/bionic-compat.c b/patches/tinycc/bionic-compat.c
+new file mode 100644
+index 0000000000..b20b275d55
+--- /dev/null
++++ b/patches/tinycc/bionic-compat.c
+@@ -0,0 +1,35 @@
++/*
++ * Bionic compatibility shims for TinyCC on Android.
++ *
++ * Overlaid into the TinyCC source root (scripts/build/deps/tinycc.ts) and
++ * compiled into libtcc ONLY for `--abi=android`. Android's bionic libc does
++ * not export some long-double math entry points that TinyCC references
++ * (verified on-device: `ld.lld: error: undefined symbol: ldexpl`, referenced
++ * by tccpp.c:parse_number). glibc/musl/macOS provide these, so this unit is
++ * Android-only.
++ */
++#include <math.h>
++
++/*
++ * ldexpl: x * 2^n. On aarch64 Android `long double` is IEEE binary128, so we
++ * cannot simply delegate to the double `ldexp` without losing the extra
++ * mantissa bits. Instead we scale by an EXACT power of two: 2^s built with
++ * double `scalbn` (a pure power of two is exact in double up to 2^1023) and
++ * promoted to long double exactly, then multiplied in long double. Chunking s
++ * to <=1000 keeps the factor in double's exponent range; the loop lets the
++ * result overflow to +/-inf or underflow to 0 naturally for extreme n.
++ */
++long double ldexpl(long double x, int n) {
++    long double r = x;
++    while (n > 0) {
++        int s = n < 1000 ? n : 1000;
++        r *= (long double) scalbn(1.0, s);
++        n -= s;
++    }
++    while (n < 0) {
++        int s = n > -1000 ? n : -1000;
++        r *= (long double) scalbn(1.0, s);
++        n -= s;
++    }
++    return r;
++}
+diff --git a/scripts/android-build-env.sh b/scripts/android-build-env.sh
+new file mode 100755
+index 0000000000..6d337555ff
+--- /dev/null
++++ b/scripts/android-build-env.sh
+@@ -0,0 +1,40 @@
++#!/usr/bin/env bash
++# Assemble the full userspace build env for cross-compiling Android Bun with
++# TinyCC enabled, then run the requested build.ts subcommand args.
++#
++#   source scripts/android-build-env.sh   # to get env in current shell
++#   scripts/android-build-env.sh <args>   # to run `bun scripts/build.ts <args>`
++set -euo pipefail
++
++# LLVM 21.1.8 (conda env)
++# shellcheck disable=SC1091
++source "$HOME/miniconda3/etc/profile.d/conda.sh"
++conda activate llvm21
++
++# Rust (pinned nightly via rust-toolchain.toml in repo)
++export RUSTUP_HOME="$HOME/.rustup"
++export CARGO_HOME="$HOME/.cargo"
++export PATH="$HOME/.cargo/bin:$PATH"
++
++# Android NDK r27c
++export ANDROID_NDK_ROOT="$HOME/android-ndk"
++
++# Userspace Perl libs (system Fedora perl lacks the `bigint` pragma that
++# WebKit's create_hash_table codegen needs; vendored from CPAN bignum dist).
++if [ -d "$HOME/perl5/lib/perl5" ]; then
++  export PERL5LIB="$HOME/perl5/lib/perl5${PERL5LIB:+:$PERL5LIB}"
++fi
++
++# Make sure conda llvm bin wins for clang/clang++/ld.lld/llvm-ar
++export PATH="$HOME/miniconda3/envs/llvm21/bin:$PATH"
++
++echo "clang : $(command -v clang)  ($(clang --version | head -1))"
++echo "rustc : $(rustup run nightly-2026-05-06 rustc --version 2>/dev/null || echo missing)"
++echo "ndk   : $ANDROID_NDK_ROOT ($([ -d "$ANDROID_NDK_ROOT/toolchains" ] && echo ok || echo MISSING))"
++
++if [ "${BASH_SOURCE[0]}" != "${0}" ]; then
++  return 0 2>/dev/null || true
++fi
++
++cd "$(dirname "${BASH_SOURCE[0]}")/.."
++exec bun scripts/build.ts "$@"
+diff --git a/scripts/android-ffi-spike.sh b/scripts/android-ffi-spike.sh
+new file mode 100755
+index 0000000000..f98712c63f
+--- /dev/null
++++ b/scripts/android-ffi-spike.sh
+@@ -0,0 +1,57 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++ADB_BIN="${ADB_BIN:-adb}"
++REMOTE_DIR="${REMOTE_DIR:-/data/local/tmp/bun-ffi-spike}"
++
++echo "[1/4] Building Bun for linux/aarch64 Android with TinyCC enabled"
++cd "$ROOT_DIR"
++bun scripts/build.ts --profile=release --os=linux --arch=aarch64 --abi=android --tinycc=on
++
++echo "[2/4] Locating Android bun binary"
++BUN_ANDROID_BIN="${BUN_ANDROID_BIN:-}"
++if [[ -z "$BUN_ANDROID_BIN" ]]; then
++  while IFS= read -r candidate; do
++    if file "$candidate" | grep -qi "android"; then
++      BUN_ANDROID_BIN="$candidate"
++      break
++    fi
++  done < <(find "$ROOT_DIR/build" -type f \( -name bun -o -name bun-profile -o -name bun-debug \) 2>/dev/null)
++fi
++
++if [[ -z "$BUN_ANDROID_BIN" || ! -f "$BUN_ANDROID_BIN" ]]; then
++  echo "Could not locate Android bun binary. Set BUN_ANDROID_BIN=/absolute/path/to/binary and retry."
++  exit 1
++fi
++
++echo "Using binary: $BUN_ANDROID_BIN"
++
++echo "[3/4] Pushing binary + smoke test to device"
++"$ADB_BIN" shell "mkdir -p '$REMOTE_DIR'"
++"$ADB_BIN" push "$BUN_ANDROID_BIN" "$REMOTE_DIR/bun" >/dev/null
++"$ADB_BIN" shell "chmod 755 '$REMOTE_DIR/bun'"
++
++cat > /tmp/bun-ffi-smoke.mjs <<'EOF'
++import { dlopen, FFIType } from "bun:ffi";
++
++try {
++  const lib = dlopen("liblog.so", {
++    __android_log_write: {
++      args: [FFIType.i32, FFIType.ptr, FFIType.ptr],
++      returns: FFIType.i32,
++    },
++  });
++
++  console.log("DLOPEN_OK", Object.keys(lib.symbols));
++  lib.close();
++} catch (err) {
++  console.error("DLOPEN_FAIL", err?.message ?? String(err));
++  process.exit(1);
++}
++EOF
++
++"$ADB_BIN" push /tmp/bun-ffi-smoke.mjs "$REMOTE_DIR/ffi-smoke.mjs" >/dev/null
++
++echo "[4/4] Running smoke test on device"
++"$ADB_BIN" shell "cd '$REMOTE_DIR' && ./bun ffi-smoke.mjs"
+diff --git a/scripts/build/buildOptionsRs.ts b/scripts/build/buildOptionsRs.ts
+index a24fc16829..8abb27a622 100644
+--- a/scripts/build/buildOptionsRs.ts
++++ b/scripts/build/buildOptionsRs.ts
+@@ -62,15 +62,11 @@ export function generateBuildOptionsRs(cfg: Config): string {
+     "",
+     "// Target/profile-derived — kept as `cfg!()` so cross-target",
+     "// `cargo check` evaluates per-triple. Values agree with `Config`:",
+-    "// rust.ts sets `--cfg=bun_asan` ⇔ `cfg.asan`, and `cfg.tinycc`'s",
+-    "// default (config.ts) is the negation of this predicate.",
++    "// rust.ts sets `--cfg=bun_asan` ⇔ `cfg.asan` and",
++    "// `--cfg=bun_tinycc` ⇔ `cfg.tinycc`.",
+     "pub const ENABLE_LOGS: bool = cfg!(debug_assertions);",
+     "pub const ENABLE_ASAN: bool = cfg!(bun_asan);",
+-    "pub const ENABLE_TINYCC: bool = !cfg!(any(",
+-    `    all(windows, target_arch = "aarch64"),`,
+-    `    target_os = "android",`,
+-    `    target_os = "freebsd",`,
+-    "));",
++    "pub const ENABLE_TINYCC: bool = cfg!(bun_tinycc);",
+     "",
+   ];
+ 
+diff --git a/scripts/build/config.ts b/scripts/build/config.ts
+index 3805759394..95c4c8d782 100644
+--- a/scripts/build/config.ts
++++ b/scripts/build/config.ts
+@@ -1085,6 +1085,21 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
+     }
+   }
+ 
++  // Android strip: the linked binary is an Android/bionic aarch64 PIE that the
++  // host's GNU strip (binutils) can't parse ("Unable to recognise the format
++  // of the input file"). Use llvm-strip, exactly like the darwin-cross case
++  // above — it ships in the same LLVM install we already require and reads ELF
++  // for any target. llvm-strip is resolved on linux hosts in tools.ts.
++  let androidStrip: string | undefined;
++  if (abi === "android" && host.os === "linux") {
++    if (toolchain.llvmStrip === undefined) {
++      throw new BuildError("Cross-compiling for Android requires llvm-strip (GNU strip can't read Android ELF)", {
++        hint: "Install llvm for the same version as clang (provides llvm-strip): apt install llvm-21 (or equivalent).",
++      });
++    }
++    androidStrip = toolchain.llvmStrip;
++  }
++
+   return {
+     os,
+     arch,
+@@ -1144,7 +1159,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
+     rustLld: toolchain.rustLld,
+     rustLlvmVersion: toolchain.rustLlvmVersion,
+     rustSysroot: toolchain.rustSysroot,
+-    strip: ld64StripSwap?.strip ?? toolchain.strip,
++    strip: ld64StripSwap?.strip ?? androidStrip ?? toolchain.strip,
+     dsymutil: toolchain.dsymutil,
+     bun: toolchain.bun,
+     jsRuntime: toolchain.jsRuntime,
+diff --git a/scripts/build/deps/tinycc.ts b/scripts/build/deps/tinycc.ts
+index 499a83bc16..df1fa709c6 100644
+--- a/scripts/build/deps/tinycc.ts
++++ b/scripts/build/deps/tinycc.ts
+@@ -28,7 +28,15 @@ export const tinycc: Dependency = {
+     commit: TINYCC_COMMIT,
+   }),
+ 
+-  patches: ["patches/tinycc/tcc.h.patch"],
++  // Android overlays a bionic compat unit (ldexpl etc. missing from bionic
++  // libc; verified on-device). Non-.patch entries are copied into the source
++  // root as-is, so it lands at <src>/bionic-compat.c and is added to `sources`
++  // below. Patch contents are part of the source identity hash, so the overlay
++  // only changes android builds — every other target stays byte-identical.
++  patches: cfg =>
++    cfg.abi === "android"
++      ? ["patches/tinycc/tcc.h.patch", "patches/tinycc/bionic-compat.c"]
++      : ["patches/tinycc/tcc.h.patch"],
+ 
+   build: cfg => {
+     const sources = ["libtcc.c", "tccpp.c", "tccgen.c", "tccdbg.c", "tccelf.c", "tccasm.c", "tccrun.c"];
+@@ -36,6 +44,8 @@ export const tinycc: Dependency = {
+     else sources.push("x86_64-gen.c", "x86_64-link.c", "i386-asm.c");
+     if (cfg.darwin) sources.push("tccmacho.c");
+     if (cfg.windows) sources.push("tccpe.c");
++    // bionic compat shims (overlaid above) — Android only.
++    if (cfg.abi === "android") sources.push("bionic-compat.c");
+ 
+     const defines: Record<string, string | number | true> = {
+       CONFIG_TCC_PREDEFS: true,
+diff --git a/scripts/build/rust.ts b/scripts/build/rust.ts
+index 698ae952ba..0d5a38cda2 100644
+--- a/scripts/build/rust.ts
++++ b/scripts/build/rust.ts
+@@ -477,6 +477,13 @@ export function emitRust(n: Ninja, cfg: Config, inputs: RustBuildInputs): string
+     rustflags.push("-Zsanitizer=address");
+     rustflags.push("--cfg=bun_asan");
+   }
++  // TinyCC availability is controlled by build `Config` (cfg.tinycc), not
++  // raw target triples. Keep a dedicated cfg flag so Rust code can follow the
++  // build graph decision for experimental targets such as Android.
++  rustflags.push("--check-cfg=cfg(bun_tinycc)");
++  if (cfg.tinycc) {
++    rustflags.push("--cfg=bun_tinycc");
++  }
+   // `bun_codegen_embed`: embed codegen-output `.js` (`include_bytes!`) instead
+   // of reading them from `BUN_CODEGEN_DIR` at runtime. Mirrors Zig
+   // `BunBuildOptions.shouldEmbedCode() = optimize != .Debug or codegen_embed`.
+diff --git a/src/tcc_sys/tcc.rs b/src/tcc_sys/tcc.rs
+index 8d23375678..6a345cd7ae 100644
+--- a/src/tcc_sys/tcc.rs
++++ b/src/tcc_sys/tcc.rs
+@@ -11,10 +11,10 @@ pub type TCCErrorFunc = Option<unsafe extern "C" fn(opaque: *mut c_void, msg: *c
+ /// Typed error callback signature for a given context type.
+ pub type ErrorFunc<Ctx> = unsafe extern "C" fn(ctx: *mut Ctx, msg: *const c_char);
+ 
+-// `libtcc.a` is only built where `cfg.tinycc` is true (`scripts/build/config.ts`):
+-// not Windows/aarch64 (TinyCC has no aarch64-pe-coff backend), not Android, not
+-// FreeBSD (the vendored fork doesn't support those targets). On those platforms
+-// these `extern "C"` decls would be undefined at link:
++// `libtcc.a` is only built where `cfg.tinycc` is true (`scripts/build/config.ts`).
++// The Rust side mirrors that decision through `--cfg=bun_tinycc`
++// (`scripts/build/rust.ts`). When tinycc is disabled, these `extern "C"`
++// declarations would be undefined at link:
+ // `bun_runtime::ffi::ffi_body::{Source::add,
+ // CompileC::compile}` are reachable from `extern "C"` JS bindings and the
+ // monomorphized refs land in `libbun_rust.a` regardless of any
+@@ -24,15 +24,15 @@ pub type ErrorFunc<Ctx> = unsafe extern "C" fn(ctx: *mut Ctx, msg: *const c_char
+ // in this build"), and the `unreachable!()` makes any future gate regression
+ // loud rather than silently UB.
+ //
+-// Keep this predicate in sync with `cfg.tinycc` in `scripts/build/config.ts`.
++// Keep this predicate in sync with `--cfg=bun_tinycc` in `scripts/build/rust.ts`.
+ macro_rules! tcc_externs {
+     ($($(#[$attr:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
+-        #[cfg(not(any(target_os = "android", target_os = "freebsd", all(windows, target_arch = "aarch64"))))]
++        #[cfg(bun_tinycc)]
+         unsafe extern "C" {
+             $($(#[$attr])* fn $name($($arg: $ty),*) $(-> $ret)?;)*
+         }
+         $(
+-            #[cfg(any(target_os = "android", target_os = "freebsd", all(windows, target_arch = "aarch64")))]
++            #[cfg(not(bun_tinycc))]
+             #[allow(unused_variables, clippy::missing_safety_doc)]
+             unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
+                 unreachable!(concat!(
